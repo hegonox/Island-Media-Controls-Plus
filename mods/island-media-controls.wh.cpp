@@ -1,8 +1,8 @@
 // ==WindhawkMod==
-// @id              island-media-controls
-// @name            Island Media Controls
+// @id              island-media-controls-fork
+// @name            Island Media Controls - Fork
 // @description     Dynamic island-like media controls for the Windows 11 taskbar.
-// @version         1.0.51
+// @version         1.0.50
 // @author          usho
 // @github          https://github.com/usho-lear
 // @license         MIT
@@ -15,14 +15,15 @@
 /*
 # Island Media Controls
 
-## What's new in 1.0.50
+# Island Media Controls Plus
 
-- **Block sources** from the right-click menu without interrupting playback.
-- **Choose separate materials** for the taskbar island and expanded player. Adjust Acrylic blur and customize playback glow and pointer lighting.
-- **Scroll long titles** with fading edges, or click the artwork to bring the playing app forward.
-- **Play and pause** now respond more consistently to rapid clicks and delayed playback updates.
+## What's new in 1.0.51
 
-**Getting started** · Play, pause, skip tracks and seek from the Windows 11 taskbar. **Click the island** to open playback controls. **Right-click** to choose which apps appear.
+- **Multi-monitor support:** Choose which monitor's taskbar displays the island.
+- **Horizontal positioning:** Adjust the island's horizontal position using the X Offset setting.
+- **Improved customization:** Configure the island's placement independently with the new monitor and offset settings.
+
+**Getting started** · Play, pause, skip tracks and seek from the Windows 11 taskbar. Click the island to open playback controls. Right-click to choose which apps appear.
 
 ![Side expansion showing playback controls beside the current track](https://raw.githubusercontent.com/usho-lear/island-media-controls/main/previews/layoutpreview/hq-0.10.234/liquid-glass-sideexpansion-dark.gif)
 
@@ -91,19 +92,29 @@ If the island is hidden, turn off **Playback and behavior → Hide when no media
     - "taskbar_left_edge": "Taskbar - left overlay"
     - "taskbar_center_edge": "Taskbar - center overlay"
     - "taskbar_right_edge": "Taskbar - right overlay"
-
-  - TaskbarMonitor: 0
-    $name: Taskbar monitor
-    $description: 0 selects the primary monitor. 1 selects the first secondary monitor from left to right, then top to bottom. Reload this mod after changing the monitor.
+  - SideShowTrackInfo: true
+    $name: Show track information in Side expansion
+    $description: Turn off for artwork alone. Vertical side expansion always uses a disc.
+    #! $showIf: {Main.DisplayMode: side_expand}
+  - ScrollLongTitles: false
+    $name: Scroll long titles
+    $description: Scroll overflowing track titles back and forth on the island and in the expanded player.
+  - Material: "liquid_glass"
+    $name: Island material
+    $description: The taskbar island and source menu share a surface. Side controls use the same theme with contrast adjustments.
+    $options:
+    - "solid_material": "Solid Material"
+    - "mica_like": "Mica-like"
+    - "acrylic": "Acrylic glass"
+    - "liquid_glass": "Liquid Glass"
+    - "transparent": "Transparent"
+    - "transparent_borderless": "Transparent borderless"
+  - CompactOpacity: 20
+    $name: Background opacity (%)
+    $description: Applies to this material on the island, side controls and source menu. At 0% the background is clear.
+    #! $showIf: {Main.Material: transparent}
     #! $min: 0
-    #! $max: 8
-    #! $format: slider
-
-  - OffsetX: 0
-    $name: Horizontal offset (X)
-    $description: Move the island horizontally.
-    #! $min: -500
-    #! $max: 500
+    #! $max: 100
     #! $format: slider
   - CompactBorderlessOpacity: 20
     $name: Background opacity (%)
@@ -555,8 +566,6 @@ namespace {
 
 struct Settings {
     std::wstring position = L"tray_left";
-    int taskbarMonitor = 0;
-    int offsetX = 0;
     int compactWidth = 169;
     bool sideExpand = false;
     bool sideShowTrackInfo = true;
@@ -3507,11 +3516,6 @@ MediaSources CombinedSources(MediaSources result, MediaSources const& menu) {
 
 Settings ReadSettings() {
     Settings settings;
-    settings.taskbarMonitor =
-        Clamp(GetGroupedIntSetting(L"Main.TaskbarMonitor"), 0, 8);
-
-    settings.offsetX =
-        Clamp(GetGroupedIntSetting(L"Main.OffsetX"), -500, 500);
     settings.position = GetStringSetting(L"Main.Position", L"tray_left");
     settings.compactWidth = Clamp(GetGroupedIntSetting(L"Main.CompactWidth"), 96, 320);
 
@@ -3626,83 +3630,20 @@ Settings ReadSettings() {
 }
 
 HWND FindCurrentProcessTaskbarWnd() {
-    struct TaskbarCandidate {
-        HWND hwnd;
-        RECT bounds;
-    };
-
-    struct SearchContext {
-        DWORD processId;
-        HWND primary = nullptr;
-        std::vector<TaskbarCandidate> secondary;
-    };
-
-    SearchContext context{};
-    context.processId = GetCurrentProcessId();
-
+    HWND result = nullptr;
     EnumWindows([](HWND hwnd, LPARAM param) -> BOOL {
-        auto* context = reinterpret_cast<SearchContext*>(param);
-        DWORD processId = 0;
+        DWORD pid = 0;
         wchar_t className[64]{};
-
-        if (!GetWindowThreadProcessId(hwnd, &processId) ||
-            processId != context->processId ||
-            !GetClassNameW(hwnd, className, ARRAYSIZE(className))) {
-            return TRUE;
+        if (GetWindowThreadProcessId(hwnd, &pid) &&
+            pid == GetCurrentProcessId() &&
+            GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
+            _wcsicmp(className, L"Shell_TrayWnd") == 0) {
+            *reinterpret_cast<HWND*>(param) = hwnd;
+            return FALSE;
         }
-
-        const bool isPrimary = _wcsicmp(className, L"Shell_TrayWnd") == 0;
-        const bool isSecondary = _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0;
-        if (!isPrimary && !isSecondary) {
-            return TRUE;
-        }
-
-        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO monitorInfo{};
-        monitorInfo.cbSize = sizeof(monitorInfo);
-        if (!monitor || !GetMonitorInfoW(monitor, &monitorInfo)) {
-            return TRUE;
-        }
-
-        if (isPrimary) {
-            if (monitorInfo.dwFlags & MONITORINFOF_PRIMARY) {
-                context->primary = hwnd;
-            }
-        } else {
-            context->secondary.push_back({hwnd, monitorInfo.rcMonitor});
-        }
-
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&context));
-
-    // Keep the secondary-monitor order predictable: left-to-right, then top-to-bottom.
-    std::sort(context.secondary.begin(), context.secondary.end(),
-              [](const TaskbarCandidate& a, const TaskbarCandidate& b) {
-                  if (a.bounds.left != b.bounds.left) {
-                      return a.bounds.left < b.bounds.left;
-                  }
-                  if (a.bounds.top != b.bounds.top) {
-                      return a.bounds.top < b.bounds.top;
-                  }
-                  if (a.bounds.right != b.bounds.right) {
-                      return a.bounds.right < b.bounds.right;
-                  }
-                  return a.bounds.bottom < b.bounds.bottom;
-              });
-
-    if (g_settings.taskbarMonitor == 0) {
-        return context.primary;
-    }
-
-    const size_t secondaryIndex =
-        static_cast<size_t>(g_settings.taskbarMonitor - 1);
-    if (secondaryIndex < context.secondary.size()) {
-        return context.secondary[secondaryIndex].hwnd;
-    }
-
-    Wh_Log(L"Selected secondary taskbar %d was not found; using the primary taskbar",
-           g_settings.taskbarMonitor);
-    return context.primary;
+    }, reinterpret_cast<LPARAM>(&result));
+    return result;
 }
 
 bool RunFromWindowThread(HWND hwnd,
@@ -14593,14 +14534,9 @@ void UpdateIslandPlacement(bool refreshAnchor, bool positionOnly) {
                       : center ? (hostHeight - height) * 0.5
                       : end ? hostHeight - height - g_settings.marginRight : g_settings.marginLeft;
     }
-
-    double baseX = x;
-    x += g_settings.offsetX;
     x = Clamp(x, 0.0, std::max(0.0, hostWidth - width));
     y = Clamp(y, 0.0, std::max(0.0, hostHeight - height));
-    g_islandBaseX = baseX;
-    g_islandBaseY = y;
-    g_islandBasePositionValid = true;
+    g_islandBaseX = x; g_islandBaseY = y; g_islandBasePositionValid = true;
     double overlayWidth = g_playerGrid.Width(), overlayHeight = g_playerGrid.Height();
     if (vertical && IsDynamicCompactMode()) {
         // Keep direction stable throughout a spring; choose once while closed.
@@ -26478,16 +26414,6 @@ void Wh_ModSettingsChanged() {
     }
 
     Settings settings = ReadSettings();
-    {
-        std::lock_guard settingsLock(g_settingsMutex);
-        if (settings.taskbarMonitor != g_settings.taskbarMonitor) {
-            // The taskbar HWND and its XAML root are bound to one monitor.
-            // Switching that root in-place is unsafe, so apply this setting
-            // during the next mod reload instead of injecting into the old taskbar.
-            Wh_Log(L"Taskbar monitor changed; reload the mod to apply the new monitor");
-            return;
-        }
-    }
     {
         std::lock_guard lock(g_pendingSettingsMutex);
         g_pendingSettings = std::move(settings);
